@@ -143,8 +143,8 @@ jobs:
           git diff "$BASE"...HEAD > /tmp/pr.diff
           SIZE=$(wc -c < /tmp/pr.diff)
           echo "size=$SIZE" >> "$GITHUB_OUTPUT"
-          if [ "$SIZE" -gt 200000 ]; then
-            echo "skip=diff too large ($SIZE bytes, limit 200000)" >> "$GITHUB_OUTPUT"
+          if [ "$SIZE" -gt 400000 ]; then
+            echo "skip=diff too large ($SIZE bytes, limit 400000)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "Diff size: $SIZE bytes"
@@ -419,12 +419,46 @@ jobs:
             // Model name goes through process.env, not expression
             // interpolation, so it can never break out of the JS template.
             const body = `## 🤖 AI Review (Copilot CLI · ${process.env.REVIEW_MODEL})\n\n${review}\n\n---\n_Automated review via [ai.unistock.cloud](https://ai.unistock.cloud)_`;
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
-              body,
-            });
+            // Rewrite the existing review comment instead of stacking a new
+            // one per push. Scan this PR's issue comments (scoped to the PR
+            // number, so comments from other PRs can never be touched) for
+            // our header and update the oldest match; only create a comment
+            // if this PR has none.
+            const HEADER = '## 🤖 AI Review';
+            let existing = null;
+            try {
+              const comments = await github.paginate(
+                github.rest.issues.listComments,
+                {
+                  ...context.repo,
+                  issue_number: context.payload.pull_request.number,
+                  per_page: 100,
+                },
+              );
+              existing = comments
+                .filter((c) => c.body && c.body.startsWith(HEADER))
+                .sort((a, b) => a.created_at.localeCompare(b.created_at))[0]
+                || null;
+            } catch (e) {
+              // API failure: fall back to posting a new comment rather
+              // than failing the step.
+              core.warning(`Could not list PR comments: ${e.message}`);
+            }
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.pull_request.number,
+                body,
+              });
+            }
 
       - name: Comment on skip
         if: steps.diff.outputs.skip != '' && github.event_name == 'pull_request'
@@ -433,9 +467,39 @@ jobs:
         uses: actions/github-script@v9
         with:
           script: |
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
-              body: `## 🤖 AI Review\n\nSkipped: ${process.env.SKIP_REASON}`,
-            });
+            const body = `## 🤖 AI Review\n\nSkipped: ${process.env.SKIP_REASON}`;
+            // Rewrite the existing review comment (if any) instead of
+            // posting another "Skipped" line next to it.
+            const HEADER = '## 🤖 AI Review';
+            let existing = null;
+            try {
+              const comments = await github.paginate(
+                github.rest.issues.listComments,
+                {
+                  ...context.repo,
+                  issue_number: context.payload.pull_request.number,
+                  per_page: 100,
+                },
+              );
+              existing = comments
+                .filter((c) => c.body && c.body.startsWith(HEADER))
+                .sort((a, b) => a.created_at.localeCompare(b.created_at))[0]
+                || null;
+            } catch (e) {
+              core.warning(`Could not list PR comments: ${e.message}`);
+            }
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.pull_request.number,
+                body,
+              });
+            }
