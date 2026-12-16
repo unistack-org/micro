@@ -468,6 +468,13 @@ jobs:
         with:
           script: |
             const body = `## 🤖 AI Review\n\nSkipped: ${process.env.SKIP_REASON}`;
+            // Fork PRs: the workflow token cannot comment on a fork's PR
+            // ("Resource not accessible by integration", 403). Log the body
+            // instead of failing a job that is meant to be skipped.
+            if (context.payload.pull_request.head.repo.fork) {
+              core.info(`Skip comment (fork PR):\n${body}`);
+              return;
+            }
             // Rewrite the existing review comment (if any) instead of
             // posting another "Skipped" line next to it.
             const HEADER = '## 🤖 AI Review';
