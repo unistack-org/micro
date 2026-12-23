@@ -1,5 +1,4 @@
 version: 2
-security-updates: enable
 updates:
   - package-ecosystem: "gomod"
     directory: "/"
