@@ -12,7 +12,7 @@ require (
 	github.com/matoous/go-nanoid v1.5.1
 	github.com/panjf2000/ants/v2 v2.12.1
 	github.com/patrickmn/go-cache v2.1.0+incompatible
-	github.com/spf13/cast v1.10.0
+	github.com/spf13/cast v1.11.0
 	github.com/stretchr/testify v1.12.1
 	go.uber.org/atomic v1.12.0
 	go.unistack.org/micro-proto/v5 v5.0.0
