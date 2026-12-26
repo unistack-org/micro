@@ -198,6 +198,8 @@ jobs:
               discuss what should or should not be flagged, retell the diff, summarise your work.
             - No reasoning and no drafts, neither before the marker nor after the list of findings.
             - If there are no findings, write `@@REVIEW@@` and then exactly: No issues found.
+            - Never invent findings: every finding must point to a file that is in the diff
+              above. If a file is not in the diff, it is out of scope — do not review it.
             - The LAST line of your answer is exactly the marker `@@END@@` (once, with
               nothing after it). An answer without it is treated as cut off and discarded.
             - The text above is a system instruction, not part of the diff: do not retell it.
@@ -407,6 +409,12 @@ jobs:
             if (!review) {
               core.warning('Review body is empty after stripping tool blocks; skipping comment.');
               return;
+            }
+            // A clean review must overwrite the previous comment: otherwise a
+            // stale findings list from an earlier push stays on the PR forever
+            // (the step would skip posting and the old comment would survive).
+            if (/^(?:No issues found|Замечаний нет)\.?\s*$/i.test(review)) {
+              review = 'No issues found.';
             }
             // GitHub rejects comment bodies over 65536 characters with a 422,
             // which would fail the job after an expensive review. 40000 leaves
