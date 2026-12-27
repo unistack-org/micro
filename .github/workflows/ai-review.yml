@@ -35,7 +35,10 @@ jobs:
     # pull_request context, so manual runs are unaffected.
     if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # 45m covers up to ~7 diff chunks in the worst case: the per-attempt
+    # timeout scales down with the chunk count so N × 3 × T + sleeps stays
+    # under 45m. A single-chunk run stays at ~21.7m.
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -83,7 +86,7 @@ jobs:
             # is not a fork PR (there every secret is empty and Prepare diff
             # turns the job into a skip). A model without a gateway means a
             # deleted/renamed gateway secret: fail here, because passing would
-            # burn 3 attempts x 600s in "Run AI review" on a provider that
+            # burn up to 7 x 3 attempts in "Run AI review" on a provider that
             # cannot answer.
             echo "UNISTOCK_AI_REVIEW_MODEL is set, but the gateway URL/key secret is empty." >&2
             exit 1
@@ -140,13 +143,27 @@ jobs:
             BASE_REF="$DEFAULT_BRANCH"
           fi
           BASE="origin/$BASE_REF"
-          git diff "$BASE"...HEAD > /tmp/pr.diff
+          # Generated files are excluded from the review: they are produced by
+          # `make generate` (entc, gqlgen, atlas) and are never reviewed by
+          # hand — the same paths the Makefile keeps out of lint/vet/gofmt
+          # (LINT_IGNORE). Without this, a PR that touches one ent schema
+          # carries ~1MB of generated diff into the model's prompt and blows
+          # the 128k-token budget (PR 288: 1,010,362 -> 7,921 bytes).
+          EXCLUDES=(
+            ':(exclude)ent'
+            ':(exclude)ent.graphql'
+            ':(exclude)internal/platform/graphql/generated'
+            ':(exclude)migrations/control/atlas.sum'
+            ':(exclude)web/src/api/types.generated.ts'
+          )
+          git diff "$BASE"...HEAD -- . "${EXCLUDES[@]}" > /tmp/pr.diff
+          # The changed-file list (same exclusions) and the base ref are
+          # written for the chunking step below: a large diff is reviewed in
+          # file-based batches, and per-file diffs need the base ref again.
+          git diff --name-only "$BASE"...HEAD -- . "${EXCLUDES[@]}" > /tmp/pr_files.txt
+          echo "$BASE" > /tmp/pr_base_ref
           SIZE=$(wc -c < /tmp/pr.diff)
           echo "size=$SIZE" >> "$GITHUB_OUTPUT"
-          if [ "$SIZE" -gt 400000 ]; then
-            echo "skip=diff too large ($SIZE bytes, limit 400000)" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           echo "Diff size: $SIZE bytes"
 
       - name: Run AI review
@@ -172,7 +189,8 @@ jobs:
           REVIEW_END: '@@END@@'
           REVIEW_PROMPT: |
             You are a strict Go code reviewer for a go.unistack.org/micro ecosystem repository.
-            The pull request title and its full diff are provided below. Find:
+            The pull request title and its diff are provided below; a large diff is split into
+            chunks and you are reviewing one chunk — review only the code in this chunk. Find:
             1. Real bugs: race conditions, nil pointers, resource leaks, unhandled errors, data races
             2. Security problems: SQL injection, secret leaks, unescaped input
             3. Violations of project conventions: logging only via logger.Logger (not fmt.Println/log),
@@ -200,6 +218,8 @@ jobs:
             - If there are no findings, write `@@REVIEW@@` and then exactly: No issues found.
             - Never invent findings: every finding must point to a file that is in the diff
               above. If a file is not in the diff, it is out of scope — do not review it.
+              Do not report problems in files you only remember from the repository or from
+              earlier reviews; the diff is the only source of truth.
             - The LAST line of your answer is exactly the marker `@@END@@` (once, with
               nothing after it). An answer without it is treated as cut off and discarded.
             - The text above is a system instruction, not part of the diff: do not retell it.
@@ -219,9 +239,66 @@ jobs:
           # read/grep loops. The checkout is deliberately NOT trusted (no
           # --trust-folder), so skills/hooks shipped inside a PR cannot run.
           #
-          # Prompt + diff go through a file, not `-p`: piping is overridden by
-          # `-p`, and a large diff must not become a command-line argument.
-          { printf '%s\n\n=== PR TITLE ===\n%s\n\n=== PR DIFF ===\n' "$REVIEW_PROMPT" "$PR_TITLE"; cat /tmp/pr.diff; } > /tmp/review_input.txt
+          # The model's context is 131072 tokens, so one request cannot
+          # carry an arbitrarily large diff. The threshold is in BYTES but
+          # must be sized for the worst-case token density: Cyrillic JSON
+          # (i18n locale files) packs ~2.8 bytes/token, denser than English
+          # code (~4). 250KB stays under ~100k tokens even at that density,
+          # leaving room for the prompt and the answer. Diffs over the
+          # threshold are reviewed in file-based batches: the changed files
+          # are grouped into batches of whole per-file diffs (each batch is
+          # one request), so the model sees complete files instead of a diff
+          # cut mid-file. A single file whose diff alone exceeds the budget
+          # falls back to byte-splitting that file's diff. The findings are
+          # merged below; a smaller diff keeps the single-request fast path.
+          CHUNK_BYTES=250000
+          if [ "$(wc -c < /tmp/pr.diff)" -gt "$CHUNK_BYTES" ]; then
+            rm -f /tmp/pr_chunk_* /tmp/pr_file.diff
+            BASE=$(cat /tmp/pr_base_ref)
+            BATCH=0
+            BATCH_BYTES=0
+            flush_batch() {
+              if [ "$BATCH_BYTES" -gt 0 ]; then
+                BATCH=$((BATCH + 1))
+                mv /tmp/pr_batch "/tmp/pr_chunk_$(printf '%02d' "$BATCH")"
+                BATCH_BYTES=0
+              fi
+            }
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              git diff "$BASE"...HEAD -- "$f" > /tmp/pr_file.diff
+              FSIZE=$(wc -c < /tmp/pr_file.diff)
+              if [ "$FSIZE" -gt "$CHUNK_BYTES" ]; then
+                # One file alone exceeds the budget: byte-split it.
+                flush_batch
+                split -b "$CHUNK_BYTES" /tmp/pr_file.diff /tmp/pr_chunk_
+              else
+                if [ $((BATCH_BYTES + FSIZE)) -gt "$CHUNK_BYTES" ]; then
+                  flush_batch
+                fi
+                cat /tmp/pr_file.diff >> /tmp/pr_batch
+                BATCH_BYTES=$((BATCH_BYTES + FSIZE))
+              fi
+            done < /tmp/pr_files.txt
+            flush_batch
+            CHUNKS=$(find /tmp -maxdepth 1 -name 'pr_chunk_*' | grep -c .)
+            echo "Diff exceeds $CHUNK_BYTES bytes; reviewing in $CHUNKS file-based chunks."
+          else
+            CHUNKS=1
+          fi
+          # Per-attempt timeout: a single chunk keeps the proven 420s; with
+          # N chunks the whole N x 3 x T + 2 x 20s sleeps per chunk must fit
+          # the 45m job timeout, so T shrinks with the chunk count (floor
+          # 120s, cap 420s). 7 chunks is the worst case that still fits
+          # (7 x 3 x 120s + 7 x 40s = 2560s < 2700s); beyond that the job
+          # would be cancelled mid-attempt, so fail with a clear message.
+          if [ "$CHUNKS" -gt 7 ]; then
+            echo "Diff needs $CHUNKS chunks; the 45m job timeout fits at most 7." >&2
+            exit 1
+          fi
+          ATTEMPT_TIMEOUT=$(( (2700 - 40 * CHUNKS) / (3 * CHUNKS) ))
+          [ "$ATTEMPT_TIMEOUT" -lt 120 ] && ATTEMPT_TIMEOUT=120
+          [ "$ATTEMPT_TIMEOUT" -gt 420 ] && ATTEMPT_TIMEOUT=420
           # `-s` = plain text answer only (no stats/decoration). `timeout` is
           # the per-attempt backstop (124 on timeout); its status is captured
           # explicitly into COPILOT_EXIT, hence the `set +e` above.
@@ -275,56 +352,121 @@ jobs:
               cat
             fi
           }
-          for attempt in 1 2 3; do
-            echo "=== copilot attempt $attempt ==="
-            # --kill-after: SIGTERM alone can leave the Node process tree alive.
-            timeout --kill-after=30 600 env -u GITHUB_TOKEN -u GH_TOKEN copilot --model "$REVIEW_MODEL" \
-              -s --no-color --no-auto-update \
-              --reasoning-effort none \
-              --disable-builtin-mcps \
-              --available-tools __no_tools__ \
-              < /tmp/review_input.txt > /tmp/review.md 2>/tmp/copilot_err.log
-            COPILOT_EXIT=$?
-            # Normalise "exit 0 but no content" into a failure.
-            if [ "$COPILOT_EXIT" -eq 0 ] && [ ! -s /tmp/review.md ]; then
-              COPILOT_EXIT=1
+          # Each chunk is reviewed in its own request: the input file is
+          # rebuilt per chunk (prompt + title + that chunk's diff slice), and
+          # the answer lands in its own file so a failed chunk cannot clobber
+          # a sibling's findings.
+          for chunk in $(seq 1 "$CHUNKS"); do
+            if [ "$CHUNKS" -eq 1 ]; then
+              CHUNK_FILE=/tmp/pr.diff
+              CHUNK_LABEL="the diff"
+            else
+              # Batch files are numbered 01, 02, ...; byte-split fallback
+              # chunks of an oversized file use split's aa, ab, ... suffixes.
+              # Digits sort before letters, so `sort` reproduces creation
+              # order in both cases.
+              CHUNK_FILE=$(find /tmp -maxdepth 1 -name 'pr_chunk_*' | sort | sed -n "${chunk}p")
+              CHUNK_LABEL="chunk $chunk of $CHUNKS"
             fi
-            # "Non-empty" is not a usable review: the answer must carry the
-            # marker the prompt mandates. Without it the comment step strips
-            # everything, warns, and posts nothing — a green job with no
-            # review and no trace of why. Fail loudly so the retry (and, after
-            # 3 attempts, the red job) shows the raw output.
-            if [ "$COPILOT_EXIT" -eq 0 ] && ! grep -qxF "$REVIEW_MARKER" /tmp/review.md; then
-              echo "attempt $attempt produced no $REVIEW_MARKER marker (bytes=$(wc -c </tmp/review.md))" >&2
-              tail -c 500 /tmp/review.md | redact >&2
-              COPILOT_EXIT=1
+            { printf '%s\n\n=== PR TITLE ===\n%s\n\n=== PR DIFF (%s) ===\n' \
+                "$REVIEW_PROMPT" "$PR_TITLE" "$CHUNK_LABEL"
+              cat "$CHUNK_FILE"
+            } > /tmp/review_input.txt
+            OUT="/tmp/review_chunk_${chunk}.md"
+            echo "=== Reviewing $CHUNK_LABEL ==="
+            for attempt in 1 2 3; do
+              echo "=== copilot attempt $attempt ==="
+              # Diagnostic only: on a shared self-hosted runner the CLI's PATH
+              # entry has been observed to disappear between attempts
+              # (exit 127). Log where `copilot` resolves (or that it does not)
+              # so the next 127 is attributable in the log, at zero cost.
+              echo "copilot -> $(command -v copilot || echo NOT_FOUND)"
+              # --kill-after: SIGTERM alone can leave the Node process tree
+              # alive. ATTEMPT_TIMEOUT (computed above) keeps N chunks x
+              # 3 attempts x T + the sleeps under the 45m job timeout, or a
+              # hung gateway gets the job cancelled mid-attempt instead of a
+              # clean failure.
+              timeout --kill-after=30 "$ATTEMPT_TIMEOUT" env -u GITHUB_TOKEN -u GH_TOKEN copilot --model "$REVIEW_MODEL" \
+                -s --no-color --no-auto-update \
+                --reasoning-effort none \
+                --disable-builtin-mcps \
+                --available-tools __no_tools__ \
+                < /tmp/review_input.txt > "$OUT" 2>/tmp/copilot_err.log
+              COPILOT_EXIT=$?
+              # Normalise "exit 0 but no content" into a failure.
+              if [ "$COPILOT_EXIT" -eq 0 ] && [ ! -s "$OUT" ]; then
+                COPILOT_EXIT=1
+              fi
+              # "Non-empty" is not a usable review: the answer must carry the
+              # marker the prompt mandates. Without it the comment step strips
+              # everything, warns, and posts nothing — a green job with no
+              # review and no trace of why. Fail loudly so the retry (and,
+              # after 3 attempts, the red job) shows the raw output.
+              if [ "$COPILOT_EXIT" -eq 0 ] && ! grep -qxF "$REVIEW_MARKER" "$OUT"; then
+                echo "attempt $attempt produced no $REVIEW_MARKER marker (bytes=$(wc -c <"$OUT"))" >&2
+                tail -c 500 "$OUT" | redact >&2
+                COPILOT_EXIT=1
+              fi
+              # Truncated stream: the answer is complete only when its last
+              # non-empty line is the closing marker (trailing blank lines are
+              # allowed). A gateway that ends a stream mid-sentence still
+              # leaves the CLI at exit 0 with content, so "non-empty" cannot
+              # detect it.
+              if [ "$COPILOT_EXIT" -eq 0 ] &&
+                 ! [ "$(grep -v '^[[:space:]]*$' "$OUT" | tail -n 1 | tr -d '[:space:]')" = "$REVIEW_END" ]; then
+                echo "attempt $attempt ended without $REVIEW_END (stream cut off, bytes=$(wc -c <"$OUT"))" >&2
+                tail -c 500 "$OUT" | redact >&2
+                COPILOT_EXIT=1
+              fi
+              if [ "$COPILOT_EXIT" -eq 0 ]; then
+                break
+              fi
+              echo "attempt $attempt failed (exit=$COPILOT_EXIT, bytes=$(wc -c <"$OUT"))" >&2
+              tail -c 2000 /tmp/copilot_err.log | redact >&2 || true
+              [ "$attempt" -lt 3 ] && sleep 20
+            done
+            if [ "${COPILOT_EXIT:-1}" -ne 0 ] || [ ! -s "$OUT" ]; then
+              echo "AI review of $CHUNK_LABEL failed after 3 attempts (copilot exit=$COPILOT_EXIT)" >&2
+              # Only a bounded, redacted slice of stderr is logged: the CLI
+              # can echo request details (base URL, auth headers) and GitHub
+              # masks only the exact secret value, not its transformations.
+              echo "--- copilot stderr (last 2000 chars, redacted) ---" >&2
+              sed -n '1,200p' /tmp/copilot_err.log 2>/dev/null | redact | tail -c 2000 >&2
+              exit 1
             fi
-            # Truncated stream: the answer is complete only when its last
-            # non-empty line is the closing marker (trailing blank lines are
-            # allowed). A gateway that ends a stream mid-sentence still leaves
-            # the CLI at exit 0 with content, so "non-empty" cannot detect it.
-            if [ "$COPILOT_EXIT" -eq 0 ] &&
-               ! [ "$(grep -v '^[[:space:]]*$' /tmp/review.md | tail -n 1 | tr -d '[:space:]')" = "$REVIEW_END" ]; then
-              echo "attempt $attempt ended without $REVIEW_END (stream cut off, bytes=$(wc -c </tmp/review.md))" >&2
-              tail -c 500 /tmp/review.md | redact >&2
-              COPILOT_EXIT=1
-            fi
-            if [ "$COPILOT_EXIT" -eq 0 ]; then
-              break
-            fi
-            echo "attempt $attempt failed (exit=$COPILOT_EXIT, bytes=$(wc -c </tmp/review.md))" >&2
-            tail -c 2000 /tmp/copilot_err.log | redact >&2 || true
-            [ "$attempt" -lt 3 ] && sleep 20
           done
-          if [ "${COPILOT_EXIT:-1}" -ne 0 ] || [ ! -s /tmp/review.md ]; then
-            echo "AI review failed after 3 attempts (copilot exit=$COPILOT_EXIT)" >&2
-            # Only a bounded, redacted slice of stderr is logged: the CLI can
-            # echo request details (base URL, auth headers) and GitHub masks
-            # only the exact secret value, not its transformations.
-            echo "--- copilot stderr (last 2000 chars, redacted) ---" >&2
-            sed -n '1,200p' /tmp/copilot_err.log 2>/dev/null | redact | tail -c 2000 >&2
-            exit 1
+          # Merge the per-chunk answers into a single review. The comment
+          # parser picks the LAST @@REVIEW@@ marker followed by findings, so
+          # raw concatenation of chunk outputs would show only the last
+          # chunk; instead each chunk's findings section (between its own
+          # markers) is collected into one answer. A chunk that found nothing
+          # contributes nothing; if every chunk is clean the merged answer is
+          # the clean sentinel.
+          : > /tmp/review.md
+          echo "$REVIEW_MARKER" >> /tmp/review.md
+          MERGED=0
+          for f in /tmp/review_chunk_*.md; do
+            section=$(awk -v m="$REVIEW_MARKER" -v e="$REVIEW_END" '
+              { t = $0; gsub(/^[ \t\r]+|[ \t\r]+$/, "", t)
+                if (t == m) start = NR
+                else if (t == e) end = NR
+                lines[NR] = $0 }
+              END {
+                if (start == 0 || end == 0 || end <= start) exit 1
+                for (i = start + 1; i < end; i++) print lines[i]
+              }' "$f") || { echo "chunk $f has no complete findings section" >&2; exit 1; }
+            trimmed=$(printf '%s\n' "$section" | sed -e '/^[[:space:]]*$/d' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+            case "$trimmed" in
+              "No issues found."|"Замечаний нет.") continue ;;
+            esac
+            [ -n "$trimmed" ] || continue
+            printf '%s\n' "$section" >> /tmp/review.md
+            MERGED=1
+          done
+          if [ "$MERGED" -eq 0 ]; then
+            echo "No issues found." >> /tmp/review.md
           fi
+          echo "$REVIEW_END" >> /tmp/review.md
           echo "=== Review ==="
           cat /tmp/review.md
 
@@ -409,6 +551,38 @@ jobs:
             if (!review) {
               core.warning('Review body is empty after stripping tool blocks; skipping comment.');
               return;
+            }
+            // Scope filter: the model can hallucinate findings about files that
+            // are not in the diff (e.g. remembered from the repository or from
+            // an earlier review of the same PR). Drop any numbered finding
+            // whose file is not in the changed-file list; if nothing is left,
+            // the review is clean.
+            let changedFiles = [];
+            try {
+              changedFiles = fs.readFileSync('/tmp/pr_files.txt', 'utf8')
+                .split('\n').map((l) => l.trim()).filter(Boolean);
+            } catch (e) {
+              core.warning('Changed-file list unavailable; skipping scope filter.');
+            }
+            if (changedFiles.length > 0) {
+              const fileInDiff = (f) =>
+                changedFiles.some((c) => c === f || c.endsWith('/' + f) || f.endsWith('/' + c));
+              const kept = review
+                .split('\n')
+                .filter((line) => {
+                  const m = line.match(/^\s*\d+[.)]\s+(.*)$/);
+                  if (!m) return true;
+                  const fm = m[1].match(/`([^`]+)`/);
+                  if (!fm) return true;
+                  const f = fm[1].replace(/\.go$/, '');
+                  return fileInDiff(f);
+                })
+                .join('\n')
+                .trim();
+              if (kept !== review) {
+                core.warning(`Scope filter dropped findings not in the diff: ${review.length - kept.length} chars removed.`);
+                review = kept || 'No issues found.';
+              }
             }
             // A clean review must overwrite the previous comment: otherwise a
             // stale findings list from an earlier push stays on the PR forever
